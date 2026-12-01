@@ -1,20 +1,11 @@
-// Two Macs' tensor-parallel exchanges inside a command buffer: post, wait for the peer's half, add in rank order.
+// Two Macs' tensor-parallel exchanges across MTLSharedEvent seams: add in rank order, or pick the global argmax.
 #include <metal_stdlib>
 using namespace metal;
 
-constant constexpr uint POSTED = 0, GAVE_UP = 16;
+constant constexpr uint GAVE_UP = 16;
 
-// Thread 0 posts exchange x (the host then sends this rank's part) and polls until the peer's part has landed.
-inline void pair_post_wait(device atomic_uint* sync, device atomic_uint* flag, uint x, uint t) {
-  if (t != 0) return;
-  atomic_store_explicit(&sync[POSTED], x, memory_order_relaxed);
-  uint polls = 0;
-  while (int(atomic_load_explicit(flag, memory_order_relaxed) - x) < 0) {
-    if (++polls > 400000000u) {
-      atomic_fetch_add_explicit(&sync[GAVE_UP], 1u, memory_order_relaxed);
-      return;
-    }
-  }
+inline bool pair_link_broken(device atomic_uint* sync) {
+  return atomic_load_explicit(&sync[GAVE_UP], memory_order_relaxed) != 0u;
 }
 
 inline float pair_lanes(float v) {
@@ -28,15 +19,14 @@ struct PairRows {
 };
 
 // Row r: h += (rank 0's part + rank 1's part), then y = w * (h / rms(h)); the peer's words read as atomics.
-kernel void pair_add_rms(device atomic_uint* sync [[buffer(0)]], device atomic_uint* flag [[buffer(1)]],
-                         constant PairRows& a [[buffer(2)]], const device float* mine [[buffer(3)]],
-                         device atomic_uint* peer [[buffer(4)]], device float* h [[buffer(5)]],
-                         const device bfloat* w [[buffer(6)]], device float* y [[buffer(7)]],
-                         uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void pair_add_rms(device atomic_uint* sync [[buffer(0)]], constant PairRows& a [[buffer(1)]],
+                         const device float* mine [[buffer(2)]], device atomic_uint* peer [[buffer(3)]],
+                         device float* h [[buffer(4)]], const device bfloat* w [[buffer(5)]],
+                         device float* y [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
+                         uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  if (pair_link_broken(sync)) return;
   threadgroup float part[8];
-  pair_post_wait(sync, flag, a.x, t);
-  threadgroup_barrier(mem_flags::mem_device);
   device float* x = h + ulong(r) * a.stride;
   float s = 0.0f;
   for (uint i = t; i < a.width; i += 256) {
@@ -88,13 +78,15 @@ kernel void pair_argmax(const device float* logits [[buffer(0)]], constant uint4
   if (lane == 0) out[2 * r] = as_type<uint>(best), out[2 * r + 1] = at;
 }
 
-// Post, wait for the peer's halves, then each row's pick: the larger value, the lower id on a tie (one Mac's argmax).
-kernel void pair_pick(device atomic_uint* sync [[buffer(0)]], device atomic_uint* flag [[buffer(1)]],
-                      constant uint2& rx [[buffer(2)]], const device uint* mine [[buffer(3)]],
-                      device atomic_uint* peer [[buffer(4)]], device uint* picks [[buffer(5)]],
-                      uint t [[thread_index_in_threadgroup]]) {
-  pair_post_wait(sync, flag, rx.y, t);
+// Each row's pick across both Macs' halves: the larger value, the lower id on a tie (one Mac's argmax).
+kernel void pair_pick(device atomic_uint* sync [[buffer(0)]], constant uint2& rx [[buffer(1)]],
+                      const device uint* mine [[buffer(2)]], device atomic_uint* peer [[buffer(3)]],
+                      device uint* picks [[buffer(4)]], uint t [[thread_index_in_threadgroup]]) {
   if (t != 0) return;
+  if (pair_link_broken(sync)) {
+    for (uint r = 0; r < rx.x; ++r) picks[r] = 0xFFFFFFFFu;
+    return;
+  }
   for (uint r = 0; r < rx.x; ++r) {
     const float vm = as_type<float>(mine[2 * r]);
     const uint am = mine[2 * r + 1];

@@ -170,49 +170,49 @@ pub const Model = struct {
     }
 
     /// Adds a sublayer's output (`part`, or both Macs' parts via `pair`) onto `h`, then writes `rms(h) * w` to `y`.
-    pub fn reduceAddRms(m: *Model, e: mtl.ComputeEncoder, h: Ref, part: Ref, norm_w: Ref, y: Ref, rows: u32) void {
+    pub fn reduceAddRms(m: *Model, e: *mtl.ComputeEncoder, h: Ref, part: Ref, norm_w: Ref, y: Ref, rows: u32) void {
         const hid = m.c.hidden;
         if (m.pair) |p| {
             p.addRms(e, h, norm_w, y, rows, hid, m.c.eps);
         } else {
-            kn.addRms(&m.K.k, e, h, part, norm_w, .{ .width = hid, .x_stride = hid, .y_stride = hid, .parts = 1, .eps = m.c.eps }, y, rows);
+            kn.addRms(&m.K.k, e.*, h, part, norm_w, .{ .width = hid, .x_stride = hid, .y_stride = hid, .parts = 1, .eps = m.c.eps }, y, rows);
         }
     }
 
     /// One decoder layer: attention, the exchange, the MLP or the experts, the exchange into `next`'s norm.
-    fn layer(m: *Model, L: *const ly.Layer, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, next: Ref) !void {
+    fn layer(m: *Model, L: *const ly.Layer, s: *const gpu.Scratch, e: *mtl.ComputeEncoder, rows: u32, last_pos: u32, next: Ref) !void {
         const o_attn: Ref = if (m.pair) |p| p.part() else .{ .buf = s.y };
-        try ly.attention(&m.K, L, s, e, &m.c, rows, last_pos, null, .{ .buf = s.x }, o_attn);
+        try ly.attention(&m.K, L, s, e.*, &m.c, rows, last_pos, null, .{ .buf = s.x }, o_attn);
         e.barrier();
         m.reduceAddRms(e, .{ .buf = s.h }, o_attn, L.k.at(L.w.post_norm), .{ .buf = s.x }, rows);
         e.barrier();
         const o: Ref = if (m.pair) |p| p.part() else .{ .buf = s.y };
         if (L.w.mlp == .moe) {
             if (L.tfq5 != null) {
-                try ly.moeTfq5(&m.K, L, s, e, &m.c, rows, o);
+                try ly.moeTfq5(&m.K, L, s, e.*, &m.c, rows, o);
             } else {
-                try ly.route(&m.K, L, s, e, &m.c, rows, .{ .buf = s.x }, null, null);
-                try ly.expertsGpu(&m.K, L, s, e, &m.c, rows, o);
+                try ly.route(&m.K, L, s, e.*, &m.c, rows, .{ .buf = s.x }, null, null);
+                try ly.expertsGpu(&m.K, L, s, e.*, &m.c, rows, o);
             }
-        } else try ly.denseMlp(&m.K, L, s, e, &m.c, rows, .{ .buf = s.x }, o);
+        } else try ly.denseMlp(&m.K, L, s, e.*, &m.c, rows, .{ .buf = s.x }, o);
         e.barrier();
         m.reduceAddRms(e, .{ .buf = s.h }, o, next, .{ .buf = s.x }, rows);
         e.barrier();
     }
 
     /// The window's rows through every backbone layer: s.h the last hidden state, s.x it after the final norm.
-    pub fn backbone(m: *Model, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, ids: Ref) !void {
+    pub fn backbone(m: *Model, s: *const gpu.Scratch, e: *mtl.ComputeEncoder, rows: u32, last_pos: u32, ids: Ref) !void {
         const hid = m.c.hidden;
         const v = &m.vocab;
-        m.embedRows(e, ids, .{ .buf = s.h }, rows);
+        m.embedRows(e.*, ids, .{ .buf = s.h }, rows);
         e.barrier();
         const L0 = &m.layers[0];
-        kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, L0.k.at(L0.w.in_norm), m.glue(hid, hid), .{ .buf = s.x }, rows);
+        kn.addRms(&m.K.k, e.*, .{ .buf = s.h }, .{ .buf = s.y }, L0.k.at(L0.w.in_norm), m.glue(hid, hid), .{ .buf = s.x }, rows);
         e.barrier();
         for (m.layers, 0..) |*L, i| {
             const next = if (i + 1 < m.layers.len) m.layers[i + 1].k.at(m.layers[i + 1].w.in_norm) else v.k.at(v.norm);
             try m.layer(L, s, e, rows, last_pos, next);
-            if (m.tap) |t| if (t.captureWin(e, .{ .buf = s.h }, rows, i)) e.barrier();
+            if (m.tap) |t| if (t.captureWin(e.*, .{ .buf = s.h }, rows, i)) e.barrier();
         }
     }
 
@@ -254,58 +254,58 @@ pub const Model = struct {
     }
 
     /// Each row's next token over the whole vocabulary from normed rows `x` (1-16; solo or pair) into `picks`.
-    pub fn pick(m: *Model, e: mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref) !void {
+    pub fn pick(m: *Model, e: *mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref) !void {
         const v = &m.vocab;
         const n = v.part[1] - v.part[0];
-        try dg.encodeProject(&m.K.dg, e, x, v.k.dense(v.groups[0]), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
+        try dg.encodeProject(&m.K.dg, e.*, x, v.k.dense(v.groups[0]), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
         e.barrier();
         if (m.pair) |p| {
             p.argmax(e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
         } else {
-            kn.argmaxSolo(&m.K.k, e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
+            kn.argmaxSolo(&m.K.k, e.*, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
         }
         e.barrier();
     }
 
     /// Draft-only token pick using Q4_g32 `lm_head` when built (3.5x faster for single-row drafts; verify stays BF16).
-    pub fn pickDraft(m: *Model, e: mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref) !void {
+    pub fn pickDraft(m: *Model, e: *mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref) !void {
         return m.pickDraftConf(e, x, rows, picks, null);
     }
 
     /// Draft-only token pick + optional top-1 softmax probability `conf[rows]` for confidence-gated MTP stopping.
-    pub fn pickDraftConf(m: *Model, e: mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref, conf: ?Ref) !void {
+    pub fn pickDraftConf(m: *Model, e: *mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref, conf: ?Ref) !void {
         const v = &m.vocab;
         const n = v.part[1] - v.part[0];
         const use_q4 = rows == 1 and v.draft_q4 != null and v.draft_sc != null;
         if (use_q4) {
-            kn.lmheadQ4Gemv(&m.K.k, e, x, .{ .buf = v.draft_q4.? }, .{ .buf = v.draft_sc.? }, rows, m.c.hidden, n, .{ .buf = m.logits });
+            kn.lmheadQ4Gemv(&m.K.k, e.*, x, .{ .buf = v.draft_q4.? }, .{ .buf = v.draft_sc.? }, rows, m.c.hidden, n, .{ .buf = m.logits });
         } else {
-            try dg.encodeProject(&m.K.dg, e, x, v.k.dense(v.groups[0]), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
+            try dg.encodeProject(&m.K.dg, e.*, x, v.k.dense(v.groups[0]), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
         }
         e.barrier();
         if (m.pair) |p| {
             p.argmax(e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
         } else if (conf) |cbuf| {
-            kn.argmaxSoloConf(&m.K.k, e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks, cbuf);
+            kn.argmaxSoloConf(&m.K.k, e.*, .{ .buf = m.logits }, n, v.part[0], n, rows, picks, cbuf);
         } else {
-            kn.argmaxSolo(&m.K.k, e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
+            kn.argmaxSolo(&m.K.k, e.*, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
         }
         e.barrier();
     }
 
     /// The MTP layer on token ids[r] and row r of `hidden`: s.h its output (the next draft's), s.x that normed.
-    pub fn draft(m: *Model, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, ids: Ref, hidden: Ref) !void {
+    pub fn draft(m: *Model, s: *const gpu.Scratch, e: *mtl.ComputeEncoder, rows: u32, last_pos: u32, ids: Ref, hidden: Ref) !void {
         const L = &(m.mtp orelse return error.NoMtpHead);
         const t = L.w.mtp.?;
         const hid = m.c.hidden;
-        m.embedRows(e, ids, .{ .buf = s.h }, rows);
+        m.embedRows(e.*, ids, .{ .buf = s.h }, rows);
         e.barrier();
-        kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, L.k.at(t.enorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat }, rows);
-        kn.addRms(&m.K.k, e, hidden, .{ .buf = s.y }, L.k.at(t.hnorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat, .off = hid * 4 }, rows);
+        kn.addRms(&m.K.k, e.*, .{ .buf = s.h }, .{ .buf = s.y }, L.k.at(t.enorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat }, rows);
+        kn.addRms(&m.K.k, e.*, hidden, .{ .buf = s.y }, L.k.at(t.hnorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat, .off = hid * 4 }, rows);
         e.barrier();
-        try ly.linear(&m.K, L, e, t.eh, L.groups[ly.Layer.eh_g], .{ .buf = m.head.cat }, 2 * hid, .{ .buf = s.rot }, .{ .buf = s.h }, hid, rows);
+        try ly.linear(&m.K, L, e.*, t.eh, L.groups[ly.Layer.eh_g], .{ .buf = m.head.cat }, 2 * hid, .{ .buf = s.rot }, .{ .buf = s.h }, hid, rows);
         e.barrier();
-        kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, L.k.at(L.w.in_norm), m.glue(hid, hid), .{ .buf = s.x }, rows);
+        kn.addRms(&m.K.k, e.*, .{ .buf = s.h }, .{ .buf = s.y }, L.k.at(L.w.in_norm), m.glue(hid, hid), .{ .buf = s.x }, rows);
         e.barrier();
         try m.layer(L, s, e, rows, last_pos, L.k.at(t.head_norm));
     }

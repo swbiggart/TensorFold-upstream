@@ -196,15 +196,15 @@ pub const Engine = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = e.queue.commandBuffer();
-        const enc = cb.compute(.concurrent);
+        var enc = cb.compute(.concurrent);
         const s0 = e.scratch(0);
         e.m.tap = if (e.drafter) |d| d.tapSink(i) else null;
         defer e.m.tap = null;
-        try pw.backbone(&e.m, &s0, q, enc, n, at);
+        try pw.backbone(&e.m, &s0, q, &enc, n, at);
         var k: u32 = if (every) 0 else n - 1;
         while (k < n and (last or every)) : (k += R) {
             const rows = @min(R, n - k);
-            try e.m.pick(enc, .{ .buf = q.x, .off = @as(usize, k) * hid * 4 }, rows, .{ .buf = q.picks, .off = @as(usize, k) * 4 });
+            try e.m.pick(&enc, .{ .buf = q.x, .off = @as(usize, k) * hid * 4 }, rows, .{ .buf = q.picks, .off = @as(usize, k) * 4 });
         }
         if (e.hasMtp()) {
             // the head's rows: the one before this chunk (the slot's xs row), then all but the last
@@ -222,7 +222,7 @@ pub const Engine = struct {
             u32s(e.pass[3].idx, 1)[0] = n - 1;
             kn.gather(&e.m.K.k, enc, .{ .buf = q.x }, .{ .buf = e.pass[3].idx }, hid, hid, hid, .{ .buf = e.xs, .off = (2 * R + @as(usize, i)) * hid * 4 }, 1);
             enc.barrier();
-            if (mr > 0) try pw.draft(&e.m, &s0, q, enc, mr, at - carry);
+            if (mr > 0) try pw.draft(&e.m, &s0, q, &enc, mr, at - carry);
         }
         enc.end();
         try e.finish(cb);
@@ -256,12 +256,12 @@ pub const Engine = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = e.queue.commandBuffer();
-        const enc = cb.compute(.concurrent);
+        var enc = cb.compute(.concurrent);
         const s0 = e.scratch(0);
         e.m.tap = if (e.drafter) |d| d.tapSink(wins[0].slot) else null;
         defer e.m.tap = null;
-        try e.m.backbone(&s0, enc, rows, top, .{ .buf = e.pass[0].ids });
-        try e.m.pick(enc, .{ .buf = s0.x }, rows, .{ .buf = e.pass[0].picks });
+        try e.m.backbone(&s0, &enc, rows, top, .{ .buf = e.pass[0].ids });
+        try e.m.pick(&enc, .{ .buf = s0.x }, rows, .{ .buf = e.pass[0].picks });
         for (u32s(e.pass[2].idx, rows), 0..) |*x, r| x.* = @intCast(r);
         kn.gather(&e.m.K.k, enc, .{ .buf = s0.x }, .{ .buf = e.pass[2].idx }, hid, hid, hid, .{ .buf = e.xs }, rows);
         enc.end();
@@ -327,17 +327,17 @@ pub const Engine = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = e.queue.commandBuffer();
-        const enc = cb.compute(.concurrent);
+        var enc = cb.compute(.concurrent);
         kn.gather(&e.m.K.k, enc, .{ .buf = e.xs }, .{ .buf = e.pass[1].idx }, hid, hid, hid, .{ .buf = e.m.head.prev }, rows);
         enc.barrier();
         const s1 = e.scratch(1);
-        try e.m.draft(&s1, enc, rows, top, .{ .buf = e.pass[1].ids }, .{ .buf = e.m.head.prev });
+        try e.m.draft(&s1, &enc, rows, top, .{ .buf = e.pass[1].ids }, .{ .buf = e.m.head.prev });
         if (depth > 0) {
             if (nq == 1) {
                 const last_r: usize = rows - 1;
-                try e.m.pickDraftConf(enc, .{ .buf = s1.x, .off = last_r * hid * 4 }, 1, .{ .buf = e.pass[1].picks, .off = last_r * 4 }, .{ .buf = e.pass[1].conf, .off = last_r * 4 });
+                try e.m.pickDraftConf(&enc, .{ .buf = s1.x, .off = last_r * hid * 4 }, 1, .{ .buf = e.pass[1].picks, .off = last_r * 4 }, .{ .buf = e.pass[1].conf, .off = last_r * 4 });
             } else {
-                try e.m.pickDraftConf(enc, .{ .buf = s1.x }, rows, .{ .buf = e.pass[1].picks }, .{ .buf = e.pass[1].conf });
+                try e.m.pickDraftConf(&enc, .{ .buf = s1.x }, rows, .{ .buf = e.pass[1].picks }, .{ .buf = e.pass[1].conf });
             }
         }
         var d: u32 = 2;
@@ -352,8 +352,8 @@ pub const Engine = struct {
             kn.gather(&e.m.K.k, enc, .{ .buf = s1.h }, .{ .buf = p.idx }, hid, hid, hid, .{ .buf = e.m.head.prev }, nq);
             enc.barrier();
             const sd = e.scratch(d);
-            try e.m.draft(&sd, enc, nq, top + d - 1, .{ .buf = p.ids }, .{ .buf = e.m.head.prev });
-            try e.m.pickDraftConf(enc, .{ .buf = sd.x }, nq, .{ .buf = p.picks }, .{ .buf = p.conf });
+            try e.m.draft(&sd, &enc, nq, top + d - 1, .{ .buf = p.ids }, .{ .buf = e.m.head.prev });
+            try e.m.pickDraftConf(&enc, .{ .buf = sd.x }, nq, .{ .buf = p.picks }, .{ .buf = p.conf });
         }
         enc.end();
         try e.finish(cb);

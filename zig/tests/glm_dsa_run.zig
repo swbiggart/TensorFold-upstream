@@ -353,12 +353,14 @@ fn profile(e: *g.engine.Engine) !void {
         }.run);
         const t_head = try timeOp(e.queue, 15, c0, struct {
             fn run(x: Ctx, enc: mtl.ComputeEncoder) !void {
-                try x.m.pick(enc, .{ .buf = x.s.x }, x.rows, .{ .buf = x.s.route[0] });
+                var ce = enc;
+                try x.m.pick(&ce, .{ .buf = x.s.x }, x.rows, .{ .buf = x.s.route[0] });
             }
         }.run);
         const t_dhead = try timeOp(e.queue, 15, c0, struct {
             fn run(x: Ctx, enc: mtl.ComputeEncoder) !void {
-                try x.m.pickDraft(enc, .{ .buf = x.s.x }, x.rows, .{ .buf = x.s.route[0] });
+                var ce = enc;
+                try x.m.pickDraft(&ce, .{ .buf = x.s.x }, x.rows, .{ .buf = x.s.route[0] });
             }
         }.run);
         const proj78 = 3.0 * (t_l0_attn + t_l0_mlp) + 75.0 * (t_l3_attn + t_moe_all) + t_head;
